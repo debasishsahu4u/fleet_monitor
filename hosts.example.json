@@ -1,0 +1,11 @@
+{
+  "interval": 10,
+  "hosts": [
+    {
+      "name": "local",
+      "local": true,
+      "label": "This machine",
+      "role": "Development"
+    }
+  ]
+}
