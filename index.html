@@ -203,7 +203,14 @@ const pct = v => v == null ? null : Math.round(v);
 function fmtUp(s) { if (s == null) return '—'; const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; }
 function ago(t) { if (!t) return 'never'; const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`; }
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('on'); setTimeout(() => t.classList.remove('on'), 1200); }
-async function copy(ip) { try { await navigator.clipboard.writeText(ip); toast('Copied ' + ip); } catch { toast('IP: ' + ip); } }
+async function copy(ip) {
+  try { await navigator.clipboard.writeText(ip); toast('Copied ' + ip); return; } catch {}
+  // Direct HTTP tailnet addresses do not expose the secure-context Clipboard API.
+  const previous=document.activeElement, field=el('textarea');field.value=ip;
+  field.style.cssText='position:fixed;opacity:0;pointer-events:none';document.body.appendChild(field);
+  try {field.select();toast(document.execCommand('copy')?'Copied '+ip:'IP: '+ip);}
+  catch {toast('IP: '+ip);} finally {field.remove();previous?.focus({preventScroll:true});}
+}
 
 // derive display values from one host
 function derive(h) {

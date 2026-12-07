@@ -415,13 +415,48 @@ def write_config(path, config):
     return text
 
 
+TAILSCALE_NETWORKS = (ipaddress.ip_network('100.64.0.0/10'), ipaddress.ip_network('fd7a:115c:a1e0::/48'))
+
+
+def is_tailscale_ip(address):
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return any(ip in network for network in TAILSCALE_NETWORKS)
+
+
+def settings_request_allowed(client_address, host, origin, fetch_site, server_port,
+                             bind_address, allow_tailscale=False):
+    """Keep settings same-origin; direct tailnet access must be explicitly enabled."""
+    if fetch_site == 'cross-site' or (origin is not None and origin != 'http://' + host):
+        return False
+    try:
+        peer = ipaddress.ip_address(client_address)
+        target = urlsplit('//' + host)
+        port = target.port if target.port is not None else 80
+        if (port != server_port or target.username is not None or target.password is not None
+                or target.path or target.query or target.fragment):
+            return False
+        if peer.is_loopback and target.hostname in ('localhost', '127.0.0.1', '::1'):
+            return True
+        return bool(allow_tailscale and is_tailscale_ip(bind_address) and is_tailscale_ip(client_address)
+                    and target.hostname == str(ipaddress.ip_address(bind_address)))
+    except ValueError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', default=str(HERE / 'hosts.json'))
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--bind', default='127.0.0.1')
     ap.add_argument('--db', default=str(HERE / 'data/history.sqlite3'))
+    ap.add_argument('--allow-tailscale-settings', action='store_true',
+                    help='Allow same-origin settings from Tailscale peers when bound to a Tailscale IP')
     args = ap.parse_args()
+    if args.allow_tailscale_settings and not is_tailscale_ip(args.bind):
+        ap.error('--allow-tailscale-settings requires --bind with a specific Tailscale IP address')
     config_path = Path(args.config).resolve()
     config_text = config_path.read_text()
     cfg = json.loads(config_text)
@@ -474,19 +509,13 @@ def main():
                 pass
 
         def trusted_settings_request(self):
-            host = self.headers.get('Host', '')
-            origin = self.headers.get('Origin')
-            try:
-                request_host = urlsplit('//' + host)
-                trusted = (ipaddress.ip_address(self.client_address[0]).is_loopback
-                           and request_host.hostname in ('localhost', '127.0.0.1', '::1')
-                           and request_host.port == self.server.server_port)
-            except ValueError:
-                trusted = False
-            if not trusted or (origin is not None and origin != 'http://' + host) or self.headers.get('Sec-Fetch-Site') == 'cross-site':
-                self.send_body(403, b'{"error":"Computer settings can only be accessed from the same localhost dashboard."}')
-                return False
-            return True
+            allowed = settings_request_allowed(
+                self.client_address[0], self.headers.get('Host', ''), self.headers.get('Origin'),
+                self.headers.get('Sec-Fetch-Site'), self.server.server_port,
+                args.bind, args.allow_tailscale_settings)
+            if not allowed:
+                self.send_body(403, b'{"error":"Computer settings require a trusted client and the configured dashboard address and origin."}')
+            return allowed
 
         def do_POST(self):
             self.change_computer('POST')
@@ -618,6 +647,11 @@ def main():
         daemon_threads = True
         allow_reuse_address = True
 
+    try:
+        if ipaddress.ip_address(args.bind).version == 6:
+            Server.address_family = socket.AF_INET6
+    except ValueError:
+        pass
     srv = Server((args.bind, args.port), Handler)
     print(f'Fleet dashboard on http://{args.bind}:{args.port} ({len(state)} machines, every {interval}s)', flush=True)
     try:

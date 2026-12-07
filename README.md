@@ -60,7 +60,8 @@ It keeps history attached to the same monitor across renames; leave this value u
 
 The local computer can be added once. Remote hosts need working SSH authentication from the dashboard
 machine before they can report metrics. Passwords and private keys are never entered into or stored
-by this UI. Settings writes are accepted only from the same localhost dashboard.
+by this UI. Settings are restricted to the same localhost dashboard by default. Direct Tailscale
+settings access is opt-in as described below.
 
 ## Configuration
 
@@ -101,6 +102,26 @@ Computers added, edited, or removed through Settings apply immediately. Restart 
 `--config PATH`, `--port N`, `--bind ADDRESS`, and `--db PATH` are supported.
 The default history file is `data/history.sqlite3` (local to this dashboard, not sent anywhere).
 The launch agent can be restarted with `launchctl kickstart -k gui/$(id -u)/com.fleet.dashboard`.
+
+## Direct access over Tailscale
+
+Bind to the dashboard host's Tailscale IP to serve it directly to the tailnet. To also enable
+computer Settings for Tailscale peers, opt in explicitly:
+
+```sh
+python3 server.py --bind YOUR_TAILSCALE_IP --port 8766 --allow-tailscale-settings
+```
+
+Open `http://YOUR_TAILSCALE_IP:8766/` from a device on your tailnet. Use the same IP in the URL
+that the server is bound to. This binds only to that Tailscale address, rather than all network
+interfaces; no SSH tunnel is needed. The flag is rejected for wildcard, LAN, or localhost binds.
+Settings requests must come from a Tailscale IP and match the configured host, port, and browser
+origin. Cross-origin requests remain blocked. Existing Tailscale access rules govern who can
+reach the port; anyone allowed to reach it can view metrics and manage computers when this flag
+is enabled. There is no separate application password.
+
+For a systemd user service, set its `ExecStart` to that command and restart the service. Keep
+`Restart=on-failure` so it retries if the Tailscale address is not ready during startup.
 
 ## Optional macOS autostart
 
@@ -175,7 +196,7 @@ metrics and process names to anyone who can reach its listener. Use authenticate
 restrictions before exposing it beyond localhost. The collector reads telemetry without installing
 remote agents, changing remote settings, or requesting sudo. SQLite history stays on the dashboard host.
 
-Settings API (localhost and same-origin only): `GET /api/hosts`, `POST /api/hosts`,
+Settings API (trusted same-origin clients: localhost by default, optionally Tailscale peers): `GET /api/hosts`, `POST /api/hosts`,
 `PUT /api/hosts/NAME`, and `DELETE /api/hosts/NAME`. Read the computer's `revision` from the settings
 list and send it as the `If-Match` header for edits and removals. Missing revisions return HTTP 428;
 stale revisions or external configuration changes return HTTP 409. The settings API never returns
