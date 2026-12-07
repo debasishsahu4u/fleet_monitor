@@ -15,7 +15,7 @@ python3 server.py
 ```
 
 Open [http://127.0.0.1:8765/](http://127.0.0.1:8765/). The example monitors the local machine;
-add remote machines to `hosts.json` when ready.
+use **Settings** to add remote machines when ready.
 
 The default listener is local to the dashboard host. Nothing is installed on remote machines. No sudo is used.
 Python's standard library is the only server dependency; Python 3 on each host enables the extended
@@ -38,12 +38,25 @@ collector. Basic CPU/GPU/RAM metrics still work if remote Python is unavailable.
 - **Placement** compares headroom, accelerator hardware/interfaces, roles, and running process counts.
   It is an aid to choosing a host, not a scheduler or resource reservation.
 
-## Adding computers in Settings
+## Managing computers in Settings
 
 Open **Settings** in the dashboard header, enter a unique computer name, choose a connection type,
 and fill in the SSH destination for a remote computer. Display label, role, and IP address are optional.
 Select **Add computer** to save it and start polling immediately; a server restart is not required.
 The configured-computers list shows the connection state and collection errors.
+
+- **Edit** opens a computer's current name, SSH destination, connection type, label, role, and IP.
+  Select **Save changes** to apply edits immediately. Renaming and metadata edits preserve history;
+  changing the SSH destination or switching local/remote collection resets live readings until a
+  new collection completes. **Cancel editing** discards the form changes.
+- **Remove** asks for confirmation before removing a computer from the active fleet and stopping
+  further polling. An in-flight reading is discarded. Saved history stays in the SQLite database;
+  adding a computer again creates a fresh monitor so its data is not mixed with a previous device.
+- **Refresh computers** reloads the settings list. Conflicting edits from another tab are rejected
+  instead of overwriting newer settings. Cancel and reopen an edit after a conflict.
+
+Computers saved through Settings receive an internal `monitor_id` in the local configuration.
+It keeps history attached to the same monitor across renames; leave this value unchanged.
 
 The local computer can be added once. Remote hosts need working SSH authentication from the dashboard
 machine before they can report metrics. Passwords and private keys are never entered into or stored
@@ -84,7 +97,7 @@ Optional top-level `thresholds` overrides the defaults:
 }
 ```
 
-Computers added through Settings apply immediately. Restart the server after manually editing configuration. `interval` is the collection period in seconds.
+Computers added, edited, or removed through Settings apply immediately. Restart the server after manually editing configuration. `interval` is the collection period in seconds.
 `--config PATH`, `--port N`, `--bind ADDRESS`, and `--db PATH` are supported.
 The default history file is `data/history.sqlite3` (local to this dashboard, not sent anywhere).
 The launch agent can be restarted with `launchctl kickstart -k gui/$(id -u)/com.fleet.dashboard`.
@@ -161,3 +174,9 @@ The server binds to `127.0.0.1` by default and has no built-in authentication or
 metrics and process names to anyone who can reach its listener. Use authenticated access and network
 restrictions before exposing it beyond localhost. The collector reads telemetry without installing
 remote agents, changing remote settings, or requesting sudo. SQLite history stays on the dashboard host.
+
+Settings API (localhost and same-origin only): `GET /api/hosts`, `POST /api/hosts`,
+`PUT /api/hosts/NAME`, and `DELETE /api/hosts/NAME`. Read the computer's `revision` from the settings
+list and send it as the `If-Match` header for edits and removals. Missing revisions return HTTP 428;
+stale revisions or external configuration changes return HTTP 409. The settings API never returns
+arbitrary configuration fields or SSH authentication material.

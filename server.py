@@ -3,6 +3,7 @@
 import argparse
 import collections
 import http.server
+import hashlib
 import ipaddress
 import json
 import math
@@ -15,8 +16,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 RETENTION = 8 * 86400
@@ -237,7 +239,7 @@ def alerts_for(s, now, interval, thresholds=None):
 
 
 def public_host(s, now, interval, thresholds):
-    h = {k: v for k, v in s.items() if k not in ('alert_since', 'hist')}
+    h = {k: v for k, v in s.items() if k not in ('alert_since', 'hist', 'monitor_id')}
     h['hist'] = {k: list(v) for k, v in s.get('hist', {}).items()}
     h['age_s'] = round(now - s['last_ok'], 1) if s.get('last_ok') else None
     h['missed_samples'] = max(0, int((h['age_s'] or 0) // interval) - 1)
@@ -253,6 +255,11 @@ class Poller(threading.Thread):
         super().__init__(daemon=True)
         self.cfg, self.state, self.lock = cfg, state, lock
         self.interval, self.collector, self.cm_dir, self.store, self.thresholds = interval, collector, cm_dir, store, thresholds
+        self.entry = state[cfg['name']]
+        self.stop_event = threading.Event()
+
+    def stop(self):
+        self.stop_event.set()
 
     def run_once(self):
         start = time.time()
@@ -278,12 +285,13 @@ class Poller(threading.Thread):
             return None, str(e)[:160], time.time() - start
 
     def run(self):
-        time.sleep(self.cfg.get('_stagger', 0))
-        while True:
+        if self.stop_event.wait(self.cfg.get('_stagger', 0)):
+            return
+        while not self.stop_event.is_set():
             started = time.time()
             data, err, took = self.run_once()
             connect_ms = None
-            if not self.cfg.get('local') and self.cfg.get('ip'):
+            if not self.stop_event.is_set() and not self.cfg.get('local') and self.cfg.get('ip'):
                 t = time.monotonic()
                 try:
                     with socket.create_connection((self.cfg['ip'], 22), timeout=1.5):
@@ -292,20 +300,23 @@ class Poller(threading.Thread):
                     pass
             now = time.time()
             with self.lock:
-                s = self.state[self.cfg['name']]
+                if self.stop_event.is_set() or self.state.get(self.cfg['name']) is not self.entry:
+                    return  # Discard results from removed or replaced collectors.
+                s = self.entry
+                key = s.get('monitor_id', s['name'])
                 if data:
                     old_boot = s.get('data', {}).get('boot_id')
                     if old_boot and data.get('boot_id') and old_boot != data['boot_id']:
-                        self.store.event(s['name'], now, 'restart', 'Restart detected; cause not exposed by collector')
+                        self.store.event(key, now, 'restart', 'Restart detected; cause not exposed by collector')
                     if s.get('ok') is False:
-                        self.store.event(s['name'], now, 'recovered', 'Collection recovered')
-                    data = enrich(data, s, now, self.store, s['name'])
+                        self.store.event(key, now, 'recovered', 'Collection recovered')
+                    data = enrich(data, s, now, self.store, key)
                     s.update(ok=True, error=None, last_ok=now, data=data, consecutive_failures=0)
                     for k, v in [('cpu', data.get('cpu_pct')), ('mem', memory_pct(data)), ('gpu', data.get('gpu_pct'))]:
                         s['hist'][k].append(v)
                 else:
                     if s.get('ok') is not False:
-                        self.store.event(s['name'], now, 'failure', err)
+                        self.store.event(key, now, 'failure', err)
                     s.update(ok=False, error=err, consecutive_failures=s.get('consecutive_failures', 0) + 1,
                              failed_collections=s.get('failed_collections', 0) + 1)
                 s.update(last_attempt=now, took_s=round(took, 2), connect_ms=connect_ms,
@@ -316,20 +327,20 @@ class Poller(threading.Thread):
                 current_alerts = {a['key']: a for a in active if a['severity'] in ('warning', 'critical')}
                 for key, alert in current_alerts.items():
                     if key not in previous_alerts or alert['severity'] != previous_alerts[key]['severity']:
-                        self.store.event(s['name'], now, 'alert', alert['severity'].capitalize() + ': ' + alert['message'])
+                        self.store.event(key, now, 'alert', alert['severity'].capitalize() + ': ' + alert['message'])
                 for key, alert in previous_alerts.items():
                     if key not in current_alerts:
-                        self.store.event(s['name'], now, 'resolved', 'Cleared: ' + alert['message'] + ' (observed ' + str(round(now-old_since.get(key,now))) + 's)')
+                        self.store.event(key, now, 'resolved', 'Cleared: ' + alert['message'] + ' (observed ' + str(round(now-old_since.get(key,now))) + 's)')
                 s['active_alerts'] = current_alerts
                 s['alert_since'] = {a['key']: old_since.get(a['key'], now) for a in active}
-                s['events'] = self.store.events(s['name'])
+                s['events'] = self.store.events(key)
                 try:
-                    self.store.record(s['name'], s, now, data is not None)
+                    self.store.record(key, s, now, data is not None)
                 except sqlite3.Error as exc:
                     s['storage_error'] = str(exc)
                 else:
                     s.pop('storage_error', None)
-            time.sleep(max(1, self.interval - (time.time() - started)))
+            self.stop_event.wait(max(1, self.interval - (time.time() - started)))
 
 
 def validate_computer(payload, existing):
@@ -374,6 +385,17 @@ def validate_computer(payload, existing):
     return result
 
 
+def computer_revision(computer):
+    return hashlib.sha256(json.dumps(computer, sort_keys=True).encode()).hexdigest()
+
+
+def settings_computer(computer):
+    # Never return arbitrary configuration keys or authentication material.
+    result = {k: computer[k] for k in ('name', 'label', 'role', 'ssh', 'ip', 'local') if k in computer}
+    result['revision'] = computer_revision(computer)
+    return result
+
+
 def write_config(path, config):
     """Replace configuration atomically with owner-only permissions."""
     path = Path(path)
@@ -407,20 +429,31 @@ def main():
     thresholds = {**DEFAULT_THRESHOLDS, **cfg.get('thresholds', {})}
     store = Store(args.db)
     cm_dir = os.path.expanduser('~/.ssh')
-    lock, state = threading.Lock(), {}
-    def start_host(h, stagger=0):
-        name = h['name']
+    lock, state, pollers = threading.Lock(), {}, {}
+    def start_host(h, stagger=0, previous=None, reset=False):
+        name, key = h['name'], h.get('monitor_id', h['name'])
         s = dict(ok=None, error=None, last_ok=None, data={}, collections=0, failed_collections=0)
-        s.update(store.load(name))
-        s.update(name=name, label=h.get('label', ''), ip=h.get('ip', ''), role=h.get('role', 'Unassigned'),
-                 local=bool(h.get('local')), ok=None,
+        s.update(previous if previous is not None else store.load(key))
+        if reset:
+            s.update(ok=None, error=None, last_ok=None, data={}, collections=0, failed_collections=0,
+                     consecutive_failures=0, alert_since={}, active_alerts={}, connect_ms=None, took_s=None)
+        status = s.get('ok') if previous is not None and not reset else None
+        s.update(name=name, monitor_id=key, label=h.get('label', ''), ip=h.get('ip', ''), role=h.get('role', 'Unassigned'),
+                 local=bool(h.get('local')), ok=status,
                  hist={k: collections.deque(maxlen=90) for k in ('cpu', 'mem', 'gpu')})
-        for p in store.history(name, 900):
-            for k in s['hist']:
-                s['hist'][k].append(p.get(k))
+        if not reset:
+            if previous is not None:
+                for k in s['hist']:
+                    s['hist'][k].extend(previous.get('hist', {}).get(k, []))
+            else:
+                for point in store.history(key, 900):
+                    for k in s['hist']:
+                        s['hist'][k].append(point.get(k))
+        s['events'] = store.events(key)
         state[name] = s
         poll_config = {**h, '_stagger': stagger}
-        Poller(poll_config, state, lock, interval, HERE / 'collect.sh', cm_dir, store, thresholds).start()
+        pollers[name] = Poller(poll_config, state, lock, interval, HERE / 'collect.sh', cm_dir, store, thresholds)
+        pollers[name].start()
 
     for i, h in enumerate(cfg['hosts']):
         start_host(h, i * .4)
@@ -440,11 +473,7 @@ def main():
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def do_POST(self):
-            nonlocal config_text
-            if urlsplit(self.path).path != '/api/hosts':
-                self.send_body(404, b'{"error":"not found"}')
-                return
+        def trusted_settings_request(self):
             host = self.headers.get('Host', '')
             origin = self.headers.get('Origin')
             try:
@@ -455,27 +484,84 @@ def main():
             except ValueError:
                 trusted = False
             if not trusted or (origin is not None and origin != 'http://' + host) or self.headers.get('Sec-Fetch-Site') == 'cross-site':
-                self.send_body(403, b'{"error":"Computer settings can only be changed from the same localhost dashboard."}')
+                self.send_body(403, b'{"error":"Computer settings can only be accessed from the same localhost dashboard."}')
+                return False
+            return True
+
+        def do_POST(self):
+            self.change_computer('POST')
+
+        def do_PUT(self):
+            self.change_computer('PUT')
+
+        def do_DELETE(self):
+            self.change_computer('DELETE')
+
+        def change_computer(self, method):
+            nonlocal config_text
+            path = urlsplit(self.path).path
+            name = unquote(path[len('/api/hosts/'):]) if path.startswith('/api/hosts/') else ''
+            if (method == 'POST' and path != '/api/hosts') or (method != 'POST' and not name):
+                self.send_body(404, b'{"error":"not found"}')
+                return
+            if not self.trusted_settings_request():
                 return
             if self.headers.get_content_type() != 'application/json':
                 self.send_body(415, b'{"error":"Send computer details as application/json."}')
                 return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
-                if length <= 0 or length > 16384:
+                if length < 0 or length > 16384 or (length == 0 and method != 'DELETE'):
                     raise ValueError('Computer details must be between 1 byte and 16 KB.')
-                payload = json.loads(self.rfile.read(length))
+                payload = json.loads(self.rfile.read(length)) if length else {}
                 with lock:
-                    computer = validate_computer(payload, cfg['hosts'])
+                    old = next((h for h in cfg['hosts'] if h['name'] == name), None)
+                    if method != 'POST':
+                        if old is None:
+                            self.send_body(404, b'{"error":"This computer is no longer configured. Refresh the computer list."}')
+                            return
+                        revision = self.headers.get('If-Match', '').strip('"')
+                        if not revision:
+                            self.send_body(428, b'{"error":"Refresh the computer list before editing or removing a computer."}')
+                            return
+                        if revision != computer_revision(old):
+                            self.send_body(409, b'{"error":"This computer changed elsewhere. Cancel editing and open it again before saving or removing."}')
+                            return
+                    others = [h for h in cfg['hosts'] if h is not old]
+                    if method != 'DELETE':
+                        computer = validate_computer(payload, others)
+                        computer['monitor_id'] = old.get('monitor_id', old['name']) if old else uuid.uuid4().hex
                     if config_path.read_text() != config_text:
-                        self.send_body(409, b'{"error":"Configuration changed on disk. Restart the dashboard before adding a computer."}')
+                        self.send_body(409, b'{"error":"Configuration changed on disk. Restart the dashboard before changing computers."}')
                         return
-                    new_config = {**cfg, 'hosts': [*cfg['hosts'], computer]}
-                    config_text = write_config(config_path, new_config)
-                    cfg['hosts'].append(computer)
-                    start_host(computer)
-                    result = public_host(state[computer['name']], time.time(), interval, thresholds)
-                self.send_body(201, json.dumps({'host': result, 'message': 'Computer saved. Collection is starting.'}).encode())
+                    if method == 'POST':
+                        new_hosts = [*cfg['hosts'], computer]
+                    elif method == 'PUT':
+                        new_hosts = [computer if h is old else h for h in cfg['hosts']]
+                    else:
+                        new_hosts = others
+                    config_text = write_config(config_path, {**cfg, 'hosts': new_hosts})
+                    cfg['hosts'] = new_hosts
+                    if method == 'DELETE':
+                        pollers.pop(name).stop()
+                        state.pop(name)
+                        result = {'removed': name, 'message': 'Computer removed. Saved history is retained.'}
+                    elif method == 'POST':
+                        start_host(computer)
+                        result = {'host': public_host(state[computer['name']], time.time(), interval, thresholds),
+                                  'computer': settings_computer(computer), 'message': 'Computer saved. Collection is starting.'}
+                    else:
+                        same_target = (bool(old.get('local')) == bool(computer.get('local'))
+                                       and (bool(old.get('local')) or old.get('ssh', name) == computer.get('ssh')))
+                        if computer['name'] != name or not same_target or old.get('ip', '') != computer.get('ip', ''):
+                            pollers.pop(name).stop()
+                            previous = state.pop(name)
+                            start_host(computer, previous=previous, reset=not same_target)
+                        else:
+                            state[name].update(label=computer['label'], role=computer['role'], monitor_id=computer['monitor_id'])
+                        result = {'host': public_host(state[computer['name']], time.time(), interval, thresholds),
+                                  'computer': settings_computer(computer), 'message': 'Computer updated.'}
+                self.send_body(201 if method == 'POST' else 200, json.dumps(result).encode())
             except (ValueError, UnicodeDecodeError) as exc:
                 self.send_body(400, json.dumps({'error': str(exc)}).encode())
             except OSError:
@@ -483,7 +569,13 @@ def main():
 
         def do_GET(self):
             url = urlsplit(self.path)
-            if url.path == '/api/status':
+            if url.path == '/api/hosts':
+                if not self.trusted_settings_request():
+                    return
+                with lock:
+                    body = json.dumps({'hosts': [settings_computer(h) for h in cfg['hosts']]}).encode()
+                self.send_body(200, body)
+            elif url.path == '/api/status':
                 now = time.time()
                 with lock:
                     body = json.dumps(dict(generated=now, interval=interval, thresholds=thresholds,
@@ -493,11 +585,14 @@ def main():
             elif url.path == '/api/history':
                 q = parse_qs(url.query)
                 name, span = q.get('host', [''])[0], q.get('range', ['1h'])[0]
-                if name not in state or span not in RANGES:
+                with lock:
+                    monitored = state.get(name)
+                    key = monitored.get('monitor_id', name) if monitored else None
+                if key is None or span not in RANGES:
                     self.send_body(400, b'{"error":"Choose a configured host and range: 1h, 24h or 7d"}')
                     return
                 now = time.time()
-                points = store.history(name, RANGES[span], now)
+                points = store.history(key, RANGES[span], now)
                 # Bound response to ~600 chart points, preserving peaks and gaps.
                 step = max(60, RANGES[span] // 600)
                 groups = {}

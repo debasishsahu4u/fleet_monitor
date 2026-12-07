@@ -123,8 +123,14 @@
   .primary { color:var(--bg); background:var(--info); border-color:var(--info); font-weight:600; }
   #settings-message { margin:12px 0; min-height:20px; font-size:13px; overflow-wrap:anywhere; }
   .configured-host { display:flex; gap:12px; justify-content:space-between; align-items:center; border-top:1px solid var(--line); padding:10px 0; font-size:13px; }
+  .configured-host > div:first-child { min-width:0; flex:1; }
+  .configured-host b, #computer-form-title, #remove-description { overflow-wrap:anywhere; }
+  .computer-actions { display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
+  .danger { color:var(--hot); border-color:var(--hot); }
+  #removedialog { width:min(520px,calc(100% - 24px)); }
+  #remove-message { color:var(--hot); font-size:13px; }
   .configured-host p { margin:3px 0; } .configured-host .hint { overflow-wrap:anywhere; }
-  @media(max-width:520px) { .settings-form { grid-template-columns:1fr; } }
+  @media(max-width:520px) { .settings-form { grid-template-columns:1fr; } .configured-host { flex-wrap:wrap; } .computer-actions { width:100%; } }
 </style>
 </head>
 <body>
@@ -152,7 +158,7 @@
 <dialog id="settingsdialog" aria-labelledby="settings-title">
   <div class="dialog-head"><h2 id="settings-title">Computer settings</h2><button class="action" id="close-settings" aria-label="Close settings">Close</button></div>
   <div class="dialog-content">
-    <h3 style="margin-top:0">Add a computer</h3>
+    <h3 id="computer-form-title" style="margin-top:0">Add a computer</h3>
     <p class="hint">Remote computers must already be reachable through SSH from this dashboard machine. Existing SSH authentication is used; passwords and keys are not collected.</p>
     <form id="computer-form">
       <fieldset id="computer-fields"><div class="settings-form">
@@ -163,12 +169,16 @@
         <label><span>Role (optional)</span><input id="computer-role" name="role" maxlength="80" placeholder="e.g. Inference" autocomplete="off"></label>
         <label class="settings-wide"><span>IP address (optional)</span><input id="computer-ip" aria-label="IP address (optional)" name="ip" maxlength="45" placeholder="Tailscale or LAN IP address" autocomplete="off"><small>Used as a fallback display address and for connection timing.</small></label>
       </div></fieldset>
-      <div class="form-actions"><button class="action primary" id="save-computer" type="submit">Add computer</button><span class="hint">Saved computers start polling immediately.</span></div>
+      <div class="form-actions"><button class="action primary" id="save-computer" type="submit">Add computer</button><button class="action hide" id="cancel-edit" type="button">Cancel editing</button><span class="hint">Saved computers start polling immediately.</span></div>
       <p id="settings-message" role="status" aria-live="polite"></p>
     </form>
-    <h3>Configured computers <span class="hint" id="configured-count"></span></h3>
+    <div class="section-head"><h3>Configured computers <span class="hint" id="configured-count"></span></h3><button class="action" id="refresh-computers" type="button">Refresh computers</button></div>
     <div id="configured-computers"></div>
   </div>
+</dialog>
+<dialog id="removedialog" aria-labelledby="remove-title" aria-describedby="remove-description">
+  <div class="dialog-head"><h2 id="remove-title">Remove computer?</h2></div>
+  <div class="dialog-content"><p id="remove-description"></p><p class="hint">Monitoring will stop. Saved history will remain on this dashboard machine.</p><p id="remove-message" role="alert"></p><div class="form-actions"><button class="action" id="cancel-remove" type="button">Cancel</button><button class="action danger" id="confirm-remove" type="button">Remove computer</button></div></div>
 </dialog>
 <dialog id="hostdialog" aria-labelledby="detail-title">
   <div class="dialog-head"><h2 id="detail-title">Machine details</h2><button class="action" id="close-detail" aria-label="Close machine details">Close</button></div>
@@ -324,35 +334,95 @@ function summary(hosts) {
   if (off.length) { const c = el('span', 'chip'); c.style.color = 'var(--hot)'; c.textContent = 'Offline: ' + off.join(', '); box.appendChild(c); }
 }
 
-let settingsSaving=false;
+let settingsSaving=false, settingsComputers=null, editingComputer=null, removingComputer=null, settingsRequest=0;
 function connectionFields() {
   const local=$('#computer-connection').value==='local';
   $('#computer-ssh-label').classList.toggle('hide',local);
   $('#computer-ssh').disabled=local;$('#computer-ssh').required=!local;
 }
+function settingsMessage(text,error=false) {
+  const box=$('#settings-message');box.className=error?'warning':'';box.setAttribute('role',error?'alert':'status');box.textContent=text;
+}
+function resetComputerForm() {
+  editingComputer=null;$('#computer-form').reset();$('#computer-form-title').textContent='Add a computer';
+  $('#save-computer').textContent='Add computer';$('#cancel-edit').classList.add('hide');
+  $('#computer-name-help').textContent='A unique name used to identify this computer.';
+  connectionFields();renderSettingsHosts();
+}
+function settingsBusy(busy) {
+  settingsSaving=busy;$('#computer-fields').disabled=busy;$('#save-computer').disabled=busy;
+  $('#cancel-edit').disabled=busy;$('#refresh-computers').disabled=busy;
+  renderSettingsHosts();
+}
 function renderSettingsHosts() {
   const box=$('#configured-computers');box.textContent='';
-  const hosts=last?.hosts||[];$('#configured-count').textContent='('+hosts.length+')';
+  const hosts=settingsComputers||[];$('#configured-count').textContent=settingsComputers?'('+hosts.length+')':'';
   const localOption=$('#computer-connection').querySelector('option[value="local"]');
-  localOption.disabled=hosts.some(h=>h.local);
+  localOption.disabled=hosts.some(h=>h.local&&h.name!==editingComputer?.name);
   if(localOption.disabled&&$('#computer-connection').value==='local'){$('#computer-connection').value='ssh';connectionFields();}
+  if(settingsComputers===null){box.appendChild(el('p','hint','Loading configured computers…'));return;}
   if(!hosts.length)box.appendChild(el('p','hint','No computers configured yet. Add your first computer above.'));
-  for(const h of hosts){const row=el('div','configured-host'),info=el('div');info.appendChild(el('b','',h.name));info.appendChild(el('p','hint',[h.label,h.role,h.local?'Local collection':'SSH'].filter(Boolean).join(' · ')));if(h.error)info.appendChild(el('p','hint warning',h.error));row.appendChild(info);row.appendChild(el('span','badge '+(h.status==='offline'?'warning':''),h.status==='waiting'?'Connecting…':h.status));box.appendChild(row);}
+  for(const c of hosts){const live=last?.hosts.find(h=>h.name===c.name),row=el('div','configured-host'),info=el('div');
+    info.appendChild(el('b','',c.name));info.appendChild(el('p','hint',[c.label,c.role,c.local?'Local collection':'SSH: '+(c.ssh||c.name)].filter(Boolean).join(' · ')));
+    if(live?.error)info.appendChild(el('p','hint warning',live.error));row.appendChild(info);
+    const actions=el('div','computer-actions');const status=live?.status||'waiting';actions.appendChild(el('span','badge '+(status==='offline'?'warning':''),status==='waiting'?'Connecting…':status));
+    const edit=button('Edit',()=>editComputer(c),'action');edit.setAttribute('aria-label','Edit '+c.name);edit.dataset.focus='settings-edit-'+c.name;edit.disabled=settingsSaving;actions.appendChild(edit);
+    const remove=button('Remove',()=>confirmRemove(c),'action danger');remove.setAttribute('aria-label','Remove '+c.name);remove.dataset.focus='settings-remove-'+c.name;remove.disabled=settingsSaving;actions.appendChild(remove);
+    row.appendChild(actions);box.appendChild(row);
+  }
 }
-$('#open-settings').onclick=()=>{renderSettingsHosts();$('#settings-message').textContent='';$('#settingsdialog').showModal();$('#computer-name').focus();};
+async function loadSettings() {
+  const request=++settingsRequest;$('#refresh-computers').disabled=true;
+  try {const response=await fetch('/api/hosts',{cache:'no-store'});const result=await response.json();if(!response.ok)throw Error(result.error||'Could not load computer settings.');
+    if(request!==settingsRequest)return;settingsComputers=result.hosts;renderSettingsHosts();
+  }catch(error){if(request===settingsRequest)settingsMessage(error.message,true);}
+  finally{if(request===settingsRequest)$('#refresh-computers').disabled=settingsSaving;}
+}
+function editComputer(computer) {
+  if(settingsSaving)return;editingComputer={...computer};
+  $('#computer-form-title').textContent='Edit '+computer.name;$('#computer-name').value=computer.name;
+  $('#computer-connection').value=computer.local?'local':'ssh';$('#computer-ssh').value=computer.ssh||(computer.local?'':computer.name);
+  $('#computer-label').value=computer.label||'';$('#computer-role').value=computer.role||'';$('#computer-ip').value=computer.ip||'';
+  $('#computer-name-help').textContent='Renaming this computer keeps its saved history.';
+  $('#save-computer').textContent='Save changes';$('#cancel-edit').classList.remove('hide');
+  settingsMessage('');renderSettingsHosts();connectionFields();$('#computer-name').focus({preventScroll:true});$('#settingsdialog').scrollTop=0;
+}
+function confirmRemove(computer) {
+  if(settingsSaving)return;removingComputer={...computer};$('#remove-description').textContent='Remove '+computer.name+' from this dashboard?';
+  $('#remove-message').textContent='';$('#confirm-remove').textContent='Remove computer';$('#confirm-remove').disabled=false;
+  $('#removedialog').showModal();$('#cancel-remove').focus();
+}
+$('#open-settings').onclick=async()=>{if(settingsSaving)return;settingsComputers=null;resetComputerForm();settingsMessage('');$('#settingsdialog').showModal();$('#computer-name').focus({preventScroll:true});$('#settingsdialog').scrollTop=0;await loadSettings();};
 $('#close-settings').onclick=()=>$('#settingsdialog').close();
 $('#settingsdialog').addEventListener('close',()=>$('#open-settings').focus({preventScroll:true}));
 $('#computer-connection').onchange=connectionFields;
+$('#refresh-computers').onclick=()=>loadSettings();
+$('#cancel-edit').onclick=()=>{resetComputerForm();settingsMessage('');$('#computer-name').focus({preventScroll:true});$('#settingsdialog').scrollTop=0;};
+$('#cancel-remove').onclick=()=>$('#removedialog').close();
+$('#removedialog').addEventListener('cancel',event=>{if(settingsSaving)event.preventDefault();});
+$('#removedialog').addEventListener('close',()=>{
+  const key='settings-remove-'+removingComputer?.name;removingComputer=null;
+  const target=[...$('#configured-computers').querySelectorAll('[data-focus]')].find(e=>e.dataset.focus===key);
+  (target||$('#computer-name')).focus({preventScroll:true});
+});
+$('#confirm-remove').onclick=async()=>{
+  if(settingsSaving||!removingComputer)return;const computer={...removingComputer};settingsBusy(true);$('#confirm-remove').disabled=true;$('#cancel-remove').disabled=true;$('#confirm-remove').textContent='Removing…';
+  try {const response=await fetch('/api/hosts/'+encodeURIComponent(computer.name),{method:'DELETE',headers:{'Content-Type':'application/json','If-Match':computer.revision},body:'{}'});const result=await response.json();if(!response.ok)throw Error(result.error||'Could not remove this computer.');
+    if(last){last.hosts=last.hosts.filter(h=>h.name!==computer.name);render();}if(editingComputer?.name===computer.name)resetComputerForm();
+    settingsMessage(computer.name+' removed. Saved history is retained.');await loadSettings();await tick();$('#removedialog').close();
+  }catch(error){$('#remove-message').textContent=error.message==='Failed to fetch'?'Could not reach the server. Refresh the computer list before trying again.':error.message;await loadSettings();}
+  finally{settingsBusy(false);$('#confirm-remove').disabled=false;$('#cancel-remove').disabled=false;$('#confirm-remove').textContent='Remove computer';}
+};
 $('#computer-form').onsubmit=async event=>{
-  event.preventDefault();if(settingsSaving)return;
+  event.preventDefault();if(settingsSaving)return;const editing=editingComputer?{...editingComputer}:null;
   const name=$('#computer-name').value.trim(), local=$('#computer-connection').value==='local';
   const payload={name,local,label:$('#computer-label').value.trim(),role:$('#computer-role').value.trim(),ip:$('#computer-ip').value.trim(),ssh:local?'':$('#computer-ssh').value.trim()};
-  settingsSaving=true;$('#computer-fields').disabled=true;$('#save-computer').disabled=true;$('#save-computer').textContent='Adding…';const message=$('#settings-message');message.className='';message.setAttribute('role','status');message.textContent='Saving computer…';
-  try {const response=await fetch('/api/hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Could not add this computer.');
-    if(last&&!last.hosts.some(h=>h.name===result.host.name)){last.hosts.push(result.host);render();}
-    $('#computer-form').reset();connectionFields();message.textContent=name+' saved. Collection is starting; connection status appears below.';await tick();renderSettingsHosts();
-  }catch(error){message.className='warning';message.setAttribute('role','alert');message.textContent=error.message==='Failed to fetch'?'Could not reach the dashboard server. Your entries are preserved; try again.':error.message;}
-  finally{settingsSaving=false;$('#computer-fields').disabled=false;$('#save-computer').disabled=false;$('#save-computer').textContent='Add computer';}
+  settingsBusy(true);$('#save-computer').textContent=editing?'Saving…':'Adding…';settingsMessage('Saving computer…');
+  try {const response=await fetch(editing?'/api/hosts/'+encodeURIComponent(editing.name):'/api/hosts',{method:editing?'PUT':'POST',headers:{'Content-Type':'application/json',...(editing?{'If-Match':editing.revision}:{})},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Could not save this computer.');
+    if(last){const index=last.hosts.findIndex(h=>h.name===(editing?.name||result.host.name));if(index>=0)last.hosts[index]=result.host;else last.hosts.push(result.host);render();}
+    resetComputerForm();settingsMessage(name+(editing?' updated. Changes are active.':' saved. Collection is starting; connection status appears below.'));await loadSettings();await tick();
+  }catch(error){settingsMessage(error.message==='Failed to fetch'?'Could not reach the server. Your entries are preserved; refresh the computer list before trying again.':error.message,true);await loadSettings();}
+  finally{settingsBusy(false);$('#save-computer').textContent=editingComputer?'Save changes':'Add computer';}
 };
 
 const severityRank = {critical:3,warning:2,info:1};
